@@ -11,6 +11,108 @@ const OPERATOR_CHAR: [char; 17] = [
 
 struct OcamlExtension;
 
+#[derive(Clone, Copy)]
+enum Launcher {
+    Auto,
+    Direct,
+    Dune,
+    Opam,
+}
+
+impl Launcher {
+    fn from_settings(settings: Option<&serde_json::Value>) -> Result<Self> {
+        let Some(launcher) = settings
+            .and_then(|settings| settings.get("launcher"))
+            .and_then(serde_json::Value::as_str)
+        else {
+            return Ok(Self::Auto);
+        };
+
+        match launcher {
+            "direct" => Ok(Self::Direct),
+            "dune" => Ok(Self::Dune),
+            "opam" => Ok(Self::Opam),
+            launcher => Err(format!(
+                "Invalid ocamllsp launcher `{launcher}`. Expected `direct`, `dune`, or `opam`."
+            )),
+        }
+    }
+}
+
+fn direct_command(worktree: &zed::Worktree, user_args: Vec<String>) -> Result<zed::Command> {
+    let ocamllsp_path = worktree.which("ocamllsp").ok_or_else(|| {
+        "`launcher` is set to `direct`, but `ocamllsp` was not found in PATH.".to_string()
+    })?;
+
+    Ok(zed::Command {
+        command: ocamllsp_path,
+        args: user_args,
+        env: worktree.shell_env(),
+    })
+}
+
+fn dune_package_management_enabled(dune_path: &str, worktree: &zed::Worktree) -> bool {
+    zed::process::Command::new(dune_path)
+        .args(["pkg", "enabled", "--root", &worktree.root_path()])
+        .envs(worktree.shell_env())
+        .output()
+        .is_ok_and(|output| output.status == Some(0))
+}
+
+fn dune_command(
+    worktree: &zed::Worktree,
+    user_args: Vec<String>,
+    require_package_management: bool,
+) -> Result<zed::Command> {
+    let dune_path = worktree.which("dune").ok_or_else(|| {
+        "`launcher` is set to `dune`, but `dune` was not found in PATH.".to_string()
+    })?;
+
+    if require_package_management && !dune_package_management_enabled(&dune_path, worktree) {
+        return Err(
+            "`launcher` is set to `dune`, but `dune pkg enabled` did not succeed for this project."
+                .to_string(),
+        );
+    }
+
+    let mut args = vec![
+        "tools".to_string(),
+        "exec".to_string(),
+        "ocamllsp".to_string(),
+    ];
+    args.extend(user_args);
+
+    Ok(zed::Command {
+        command: dune_path,
+        args,
+        env: worktree.shell_env(),
+    })
+}
+
+fn opam_command(worktree: &zed::Worktree, user_args: Vec<String>) -> Result<zed::Command> {
+    let opam_path = worktree.which("opam").ok_or_else(|| {
+        "`launcher` is set to `opam`, but `opam` was not found in PATH.".to_string()
+    })?;
+
+    let mut args = vec!["exec".to_string()];
+    let opam_switch_path = PathBuf::from(worktree.root_path()).join("_opam");
+
+    if opam_switch_path.is_dir() {
+        args.push("--switch".to_string());
+        args.push(opam_switch_path.display().to_string());
+    }
+
+    args.push("--".to_string());
+    args.push("ocamllsp".to_string());
+    args.extend(user_args);
+
+    Ok(zed::Command {
+        command: opam_path,
+        args,
+        env: worktree.shell_env(),
+    })
+}
+
 impl zed::Extension for OcamlExtension {
     fn new() -> Self {
         Self
@@ -21,66 +123,45 @@ impl zed::Extension for OcamlExtension {
         language_server_id: &zed::LanguageServerId,
         worktree: &zed::Worktree,
     ) -> Result<zed::Command> {
-        let worktree_root = worktree.root_path();
-        let user_args = LspSettings::for_worktree(language_server_id.as_ref(), worktree)
-            .ok()
-            .and_then(|s| s.binary)
-            .and_then(|b| b.arguments)
+        let lsp_settings = LspSettings::for_worktree(language_server_id.as_ref(), worktree)?;
+        let launcher = Launcher::from_settings(lsp_settings.settings.as_ref())?;
+        let binary = lsp_settings.binary;
+        let user_args = binary
+            .as_ref()
+            .and_then(|binary| binary.arguments.clone())
             .unwrap_or_default();
 
-        if let Some(dune_path) = worktree.which("dune") {
-            let uses_dune_package_management = zed::process::Command::new(&dune_path)
-                .args(["pkg", "enabled", "--root", &worktree_root])
-                .envs(worktree.shell_env())
-                .output()
-                .is_ok_and(|output| output.status == Some(0));
-
-            if uses_dune_package_management {
-                let mut args = vec![
-                    "tools".to_string(),
-                    "exec".to_string(),
-                    "ocamllsp".to_string(),
-                ];
-                args.extend(user_args);
-
-                return Ok(zed::Command {
-                    command: dune_path,
-                    args,
-                    env: worktree.shell_env(),
-                });
-            }
-        }
-
-        if let Some(opam_path) = worktree.which("opam") {
-            let mut args = vec!["exec".to_string()];
-
-            let opam_switch_path = PathBuf::from(&worktree_root).join("_opam");
-
-            if opam_switch_path.is_dir() {
-                args.push("--switch".to_string());
-                args.push(opam_switch_path.display().to_string());
-            }
-            args.push("--".to_string());
-            args.push("ocamllsp".to_string());
-            args.extend(user_args);
-
+        // An explicitly configured binary always wins and is executed directly.
+        if let Some(path) = binary.and_then(|binary| binary.path) {
             return Ok(zed::Command {
-                command: opam_path,
-                args,
+                command: path,
+                args: user_args,
                 env: worktree.shell_env(),
             });
         }
 
-        let ocamllsp_path = worktree.which("ocamllsp").ok_or_else(|| {
-            "Neither dune, opam, nor ocamllsp is available. Please install one of these."
-                .to_string()
-        })?;
+        match launcher {
+            Launcher::Direct => direct_command(worktree, user_args),
+            Launcher::Dune => dune_command(worktree, user_args, true),
+            Launcher::Opam => opam_command(worktree, user_args),
+            Launcher::Auto => {
+                if let Some(dune_path) = worktree.which("dune") {
+                    if dune_package_management_enabled(&dune_path, worktree) {
+                        return dune_command(worktree, user_args, false);
+                    }
+                }
 
-        Ok(zed::Command {
-            command: ocamllsp_path,
-            args: user_args,
-            env: worktree.shell_env(),
-        })
+                if worktree.which("opam").is_some() {
+                    return opam_command(worktree, user_args);
+                }
+
+                direct_command(worktree, user_args).map_err(|_| {
+                    "Neither dune package management, opam, nor ocamllsp is available. \
+                     Please install one of these or configure `lsp.ocamllsp.binary.path`."
+                        .to_string()
+                })
+            }
+        }
     }
 
     fn language_server_initialization_options(
@@ -97,8 +178,15 @@ impl zed::Extension for OcamlExtension {
         language_server_id: &zed::LanguageServerId,
         worktree: &zed::Worktree,
     ) -> Result<Option<serde_json::Value>> {
-        LspSettings::for_worktree(language_server_id.as_ref(), worktree)
-            .map(|lsp_settings| lsp_settings.settings)
+        LspSettings::for_worktree(language_server_id.as_ref(), worktree).map(|lsp_settings| {
+            lsp_settings.settings.map(|mut settings| {
+                // `launcher` configures this extension and should not be sent to ocamllsp.
+                if let Some(settings) = settings.as_object_mut() {
+                    settings.remove("launcher");
+                }
+                settings
+            })
+        })
     }
 
     fn label_for_completion(
