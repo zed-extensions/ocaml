@@ -11,6 +11,7 @@ This extension includes support for:
 - Menhir (`.mly`)
 - OCamllex (`.mll`)
 - Odoc (`.mld`)
+- opam (`opam`, `.opam`, `.opam.locked` and `.opam.template`)
 
 # Language Server
 

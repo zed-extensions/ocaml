@@ -49,3 +49,7 @@ commit = "c5cf996c23e38a1537069fbe2d4bb83a75fc7b2f"
 [grammars.odoc_mld]
 repository = "https://github.com/manenko/tree-sitter-odoc-mld"
 commit = "2eafb2a4732b2029d03534ccb0df9134b2577161"
+
+[grammars.opam]
+repository = "https://github.com/tmcgilchrist/tree-sitter-opam"
+commit = "274979e341a7d6495dfeb212b98b35486391fd5a"
